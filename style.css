@@ -1,0 +1,79 @@
+/* 文件: style.css */
+body {
+font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+background-color: #f0f2f5;
+color: #333;
+padding: 20px;
+line-height: 1.6;
+}
+
+h1, h2 {
+color: #1c1e21;
+}
+
+.card {
+background-color: #ffffff;
+border-radius: 8px;
+padding: 16px;
+margin-top: 20px;
+box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+}
+
+.button-group {
+display: flex;
+gap: 10px;
+}
+
+button {
+background-color: #007bff;
+color: white;
+border: none;
+border-radius: 6px;
+padding: 10px 15px;
+font-size: 16px;
+cursor: pointer;
+transition: background-color 0.2s, transform 0.1s;
+}
+
+button:hover {
+background-color: #0056b3;
+}
+
+button:active {
+transform: scale(0.98);
+}
+
+button#crash-btn {
+background-color: #dc3545;
+}
+button#crash-btn:hover {
+background-color: #c82333;
+}
+
+button:disabled {
+background-color: #6c757d;
+cursor: not-allowed;
+}
+
+.note {
+font-size: 14px;
+color: #606770;
+margin-top: 10px;
+}
+
+#log-container {
+background-color: #f8f9fa;
+border: 1px solid #dee2e6;
+border-radius: 4px;
+height: 150px;
+overflow-y: auto;
+padding: 10px;
+font-family: "Courier New", Courier, monospace;
+font-size: 14px;
+}
+
+#log-container p {
+margin: 0 0 5px 0;
+border-bottom: 1px dashed #e0e0e0;
+padding-bottom: 5px;
+}

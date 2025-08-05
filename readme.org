@@ -1,0 +1,398 @@
+#+TITLE: Electron 渲染进程守护示例 (Literate Programming)
+#+AUTHOR: Gemini
+#+DESCRIPTION: 一个演示如何监控和重启 Electron 渲染进程的 Org-mode 文档.
+#+PROPERTY: header-args :tangle yes :results none :exports both
+#+OPTIONS: toc:2
+
+* 介绍
+
+本文档是一个完整的 Electron 项目，旨在演示如何实现一个健壮的渲染进程“守护”机制。当渲染进程崩溃、被杀死或长时间无响应时，主进程会自动将其重启，从而提高应用的稳定性。
+
+本文档遵循文学编程的原则，将代码和说明文字有机地结合在一起。你可以直接阅读本文档来理解整个项目的逻辑，也可以使用 Org-mode 的 =tangle= 功能从本文档中一键生成所有项目文件。
+
+核心功能包括：
+
+崩溃/被杀重启：通过监听 =render-process-gone= 事件实现。
+
+无响应重启：通过主进程与渲染进程之间的 =ping-pong= 心跳机制实现。
+
+* 如何运行
+
+步骤 1: 环境准备
+确保你的系统已经安装了 [[https://nodejs.org/][Node.js]] 和 npm。
+
+步骤 2: 生成项目文件
+将本文档保存为 =README.org=。如果你使用 Emacs 或其他支持 Org-mode 的工具，可以执行 =org-babel-tangle= 命令来自动生成下面定义的所有源代码文件。
+
+或者，手动将下面每个代码块的内容复制并保存为对应的文件名。
+
+步骤 3: 安装依赖
+在项目文件夹中打开终端，运行以下命令来安装 Electron：
+#+begin_src shell
+npm install
+#+end_src
+
+步骤 4: 启动应用
+运行以下命令来启动应用：
+#+begin_src shell
+npm start
+#+end_src
+
+启动后，你将看到一个带有测试按钮的窗口。请同时观察终端的日志输出。
+
+* 项目源代码
+
+** package.json
+
+这是项目的配置文件，定义了项目名称、入口文件、脚本和依赖。
+#+begin_src json :tangle package.json
+{
+"name": "electron-renderer-watchdog",
+"version": "1.0.0",
+"description": "一个演示如何监控和重启 Electron 渲染进程的示例",
+"main": "main.js",
+"scripts": {
+"start": "electron ."
+},
+"keywords": [],
+"author": "",
+"license": "ISC",
+"devDependencies": {
+"electron": "^28.2.3"
+}
+}
+#+end_src
+
+** main.js (主进程)
+
+这是应用的入口和核心。它负责创建浏览器窗口，并实现所有的监控和重启逻辑。
+
+=render-process-gone= 事件监听器用于处理进程崩溃或被杀死的情况。
+
+心跳机制通过定时向渲染进程发送 =ping= 消息并期待 =pong= 回复来检测无响应状态。如果超过10秒未收到回复，则认为进程假死并重启它。
+
+#+begin_src javascript :tangle main.js
+// 文件: main.js
+const { app, BrowserWindow, ipcMain } = require('electron');
+const path = require('path');
+
+let mainWindow;
+let heartbeatIntervalId = null; // 用于存储心跳定时器的 ID
+
+function createWindow() {
+mainWindow = new BrowserWindow({
+width: 800,
+height: 600,
+webPreferences: {
+preload: path.join(__dirname, 'preload.js'),
+contextIsolation: true,
+nodeIntegration: false,
+},
+});
+
+mainWindow.loadFile('index.html');
+// mainWindow.webContents.openDevTools(); // 可选：打开开发者工具
+
+// =================================================================
+// 核心功能：渲染进程守护
+// =================================================================
+const webContents = mainWindow.webContents;
+let unresponsiveTimer = null;
+const HEARTBEAT_INTERVAL = 5000; // 每 5 秒发送一次 ping
+const UNRESPONSIVE_TIMEOUT = 10000; // 10 秒收不到 pong 就认为无响应
+
+// 1. 处理进程崩溃或被杀死
+webContents.on('render-process-gone', (event, details) => {
+console.error([Main] 渲染进程消失了！原因: ${details.reason});
+if (details.reason !== 'clean-exit') {
+console.log('[Main] 准备在 1 秒后重启渲染进程...');
+// 停止心跳检测，因为进程已经不存在了
+if (heartbeatIntervalId) clearInterval(heartbeatIntervalId);
+// 延迟一秒重启，避免过于频繁
+setTimeout(() => {
+if (mainWindow && !mainWindow.isDestroyed()) {
+console.log('[Main] 正在重启...');
+webContents.reload();
+}
+}, 1000);
+}
+});
+
+// 2. 实现心跳检测机制，处理无响应
+const startHeartbeat = () => {
+// 如果窗口已经销毁，则停止
+if (mainWindow.isDestroyed()) {
+if (heartbeatIntervalId) clearInterval(heartbeatIntervalId);
+return;
+}
+
+console.log('[Main] > ping');
+webContents.send('ping');
+
+// 如果上一个无响应定时器还在，先清除
+if (unresponsiveTimer) clearTimeout(unresponsiveTimer);
+
+unresponsiveTimer = setTimeout(() => {
+  console.error('[Main] 渲染进程无响应，准备重启...');
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    webContents.reload(); // 重启
+  }
+}, UNRESPONSIVE_TIMEOUT);
+
+};
+
+// 监听 pong 回复
+ipcMain.on('pong', () => {
+console.log('[Main] < pong');
+// 清除无响应定时器，因为收到了回复
+if (unresponsiveTimer) {
+clearTimeout(unresponsiveTimer);
+unresponsiveTimer = null;
+}
+});
+
+// 监听渲染进程的强制崩溃请求
+ipcMain.on('force-crash', () => {
+console.log('[Main] 收到渲染进程的崩溃请求，正在使其崩溃...');
+webContents.forcefullyCrashRenderer();
+});
+
+// 页面加载完成后，开始心跳循环
+webContents.on('did-finish-load', () => {
+console.log('[Main] 页面加载完成，启动心跳检测。');
+// 先清除旧的定时器（如果有的话，比如在 reload 后）
+if (heartbeatIntervalId) clearInterval(heartbeatIntervalId);
+// 启动新的心跳循环
+heartbeatIntervalId = setInterval(startHeartbeat, HEARTBEAT_INTERVAL);
+});
+
+// =================================================================
+
+mainWindow.on('closed', () => {
+// 清理工作
+if (heartbeatIntervalId) clearInterval(heartbeatIntervalId);
+if (unresponsiveTimer) clearTimeout(unresponsiveTimer);
+ipcMain.removeAllListeners('pong');
+ipcMain.removeAllListeners('force-crash');
+mainWindow = null;
+});
+}
+
+app.whenReady().then(createWindow);
+
+app.on('window-all-closed', () => {
+if (process.platform !== 'darwin') {
+app.quit();
+}
+});
+
+app.on('activate', () => {
+if (BrowserWindow.getAllWindows().length === 0) {
+createWindow();
+}
+});
+#+end_src
+
+** preload.js (预加载脚本)
+
+这是主进程和渲染进程之间的安全桥梁。出于安全考虑，我们禁用了 =nodeIntegration= 并开启了 =contextIsolation=。=preload.js= 脚本通过 =contextBridge= 将主进程和渲染进程通信所必需的 API 安全地暴露给渲染进程的 =window= 对象。
+
+#+begin_src javascript :tangle preload.js
+// 文件: preload.js
+const { contextBridge, ipcRenderer } = require('electron');
+
+// 通过 contextBridge 安全地将选定的 API 暴露给渲染进程
+contextBridge.exposeInMainWorld('electronAPI', {
+// 监听来自主进程的 ping
+onPing: (callback) => ipcRenderer.on('ping', callback),
+// 发送 pong 给主进程
+sendPong: () => ipcRenderer.send('pong'),
+// 请求主进程使自己崩溃
+forceCrash: () => ipcRenderer.send('force-crash'),
+});
+#+end_src
+
+** index.html (UI 界面)
+
+这是应用的界面文件，非常简单。它包含了一些说明文字和两个用于测试的按钮。
+#+begin_src html :tangle index.html
+
+<!-- 文件: index.html -->
+
+<!DOCTYPE html>
+
+<html>
+<head>
+<meta charset="UTF-8">
+<title>Electron 渲染进程守护</title>
+<meta http-equiv="Content-Security-Policy" content="script-src 'self'">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<h1>渲染进程守护示例</h1>
+<p>该窗口受主进程监控。如果它崩溃或超过10秒无响应，主进程将自动重启它。</p>
+
+<div class="card">
+    <h2>测试功能</h2>
+    <div class="button-group">
+        <button id="crash-btn">1. 模拟崩溃</button>
+        <button id="freeze-btn">2. 模拟假死 (15秒)</button>
+    </div>
+    <p class="note">点击后，观察终端（命令行）和此窗口的变化。</p>
+</div>
+
+<div class="card">
+    <h2>状态日志</h2>
+    <div id="log-container"></div>
+</div>
+
+<script src="./renderer.js"></script>
+
+</body>
+</html>
+#+end_src
+
+** renderer.js (渲染进程逻辑)
+
+此脚本负责渲染进程的交互逻辑。
+
+它监听来自主进程的 =ping= 消息，并立即回复 =pong=。
+
+它为两个测试按钮绑定了事件：
+
+“模拟崩溃”按钮会通过 IPC 请求主进程来强制结束自己。
+
+“模拟假死”按钮会执行一个长时间的同步循环，阻塞渲染进程，使其无法响应心跳，从而触发主进程的无响应重启机制。
+
+#+begin_src javascript :tangle renderer.js
+// 文件: renderer.js
+const crashBtn = document.getElementById('crash-btn');
+const freezeBtn = document.getElementById('freeze-btn');
+const logContainer = document.getElementById('log-container');
+
+function log(message) {
+const p = document.createElement('p');
+p.textContent = [${new Date().toLocaleTimeString()}] ${message};
+logContainer.prepend(p);
+console.log(message);
+}
+
+log('渲染进程已启动并加载脚本。');
+
+// 1. 响应心跳
+window.electronAPI.onPing(() => {
+log('> 收到 ping, < 回复 pong');
+window.electronAPI.sendPong();
+});
+
+// 2. 模拟崩溃
+crashBtn.addEventListener('click', () => {
+log('警告：即将请求主进程使此页面崩溃！');
+// 请求主进程来“杀死”自己
+window.electronAPI.forceCrash();
+});
+
+// 3. 模拟假死（长时间同步任务）
+freezeBtn.addEventListener('click', () => {
+log('警告：即将进入15秒的假死状态，将无法响应任何操作...');
+freezeBtn.disabled = true;
+freezeBtn.textContent = '假死中...';
+
+const freezeDuration = 15000; // 15秒，长于10秒的超时阈值
+const end = Date.now() + freezeDuration;
+
+// 这是一个同步的、阻塞主线程的循环
+while (Date.now() < end) {
+// 什么也不做，就是空转，让进程卡住
+}
+
+log('假死状态结束（理论上这行代码不会被执行，因为页面会被重启）。');
+freezeBtn.disabled = false;
+freezeBtn.textContent = '2. 模拟假死 (15秒)';
+});
+#+end_src
+
+** style.css (样式表)
+
+最后，这是一个简单的 CSS 文件，用于美化界面。
+#+begin_src css :tangle style.css
+/* 文件: style.css */
+body {
+font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+background-color: #f0f2f5;
+color: #333;
+padding: 20px;
+line-height: 1.6;
+}
+
+h1, h2 {
+color: #1c1e21;
+}
+
+.card {
+background-color: #ffffff;
+border-radius: 8px;
+padding: 16px;
+margin-top: 20px;
+box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+}
+
+.button-group {
+display: flex;
+gap: 10px;
+}
+
+button {
+background-color: #007bff;
+color: white;
+border: none;
+border-radius: 6px;
+padding: 10px 15px;
+font-size: 16px;
+cursor: pointer;
+transition: background-color 0.2s, transform 0.1s;
+}
+
+button:hover {
+background-color: #0056b3;
+}
+
+button:active {
+transform: scale(0.98);
+}
+
+button#crash-btn {
+background-color: #dc3545;
+}
+button#crash-btn:hover {
+background-color: #c82333;
+}
+
+button:disabled {
+background-color: #6c757d;
+cursor: not-allowed;
+}
+
+.note {
+font-size: 14px;
+color: #606770;
+margin-top: 10px;
+}
+
+#log-container {
+background-color: #f8f9fa;
+border: 1px solid #dee2e6;
+border-radius: 4px;
+height: 150px;
+overflow-y: auto;
+padding: 10px;
+font-family: "Courier New", Courier, monospace;
+font-size: 14px;
+}
+
+#log-container p {
+margin: 0 0 5px 0;
+border-bottom: 1px dashed #e0e0e0;
+padding-bottom: 5px;
+}
+#+end_src

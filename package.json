@@ -1,0 +1,15 @@
+{
+"name": "electron-renderer-watchdog",
+"version": "1.0.0",
+"description": "一个演示如何监控和重启 Electron 渲染进程的示例",
+"main": "main.js",
+"scripts": {
+"start": "electron ."
+},
+"keywords": [],
+"author": "",
+"license": "ISC",
+"devDependencies": {
+"electron": "^28.2.3"
+}
+}
