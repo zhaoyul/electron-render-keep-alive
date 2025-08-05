@@ -10,7 +10,17 @@ function log(message) {
     console.log(message);
 }
 
-log('渲染进程已启动并加载脚本。');
+// 页面加载时执行的初始化函数
+async function initialize() {
+    const reason = await window.electronAPI.getLoadReason();
+    if (reason === 'recovery') {
+        log('页面已从崩溃或无响应中恢复。');
+    } else {
+        log('页面首次加载。');
+    }
+}
+
+initialize();
 
 // 1. 响应心跳
 window.electronAPI.onPing(() => {

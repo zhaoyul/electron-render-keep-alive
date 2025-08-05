@@ -8,13 +8,24 @@
 
 本文档是一个完整的 Electron 项目，旨在演示如何实现一个健壮的渲染进程“守护”机制。当渲染进程崩溃、被杀死或长时间无响应时，主进程会自动将其重启，从而提高应用的稳定性。
 
+当前示例启动了两个独立的窗口，每个窗口运行一个渲染进程，可以独立进行测试。
+
 本文档遵循文学编程的原则，将代码和说明文字有机地结合在一起。你可以直接阅读本文档来理解整个项目的逻辑，也可以使用 Org-mode 的 =tangle= 功能从本文档中一键生成所有项目文件。
 
 核心功能包括：
 
-崩溃/被杀重启：通过监听 =render-process-gone= 事件实现。
+- *崩溃/被杀重启*：通过监听 =render-process-gone= 事件实现。
+- *无响应重启*：通过主进程与渲染进程之间的 =ping-pong= 心跳机制实现。
+- *区分启动状态*：渲染进程可以知道自己是“首次加载”还是“从崩溃中恢复”，从而执行不同的初始化逻辑。
 
-无响应重启：通过主进程与渲染进程之间的 =ping-pong= 心跳机制实现。
+*对 SCADA 项目的意义*
+
+这个示例项目是为一个更大型的 SCADA（Supervisory Control and Data Acquisition）系统设计的原型。在 SCADA 应用中，客户端通常需要长时间稳定运行，并维持复杂的状态（例如，当前显示的监控画面、图表数据、报警列表等）。
+
+通过本示例演示的机制，当 SCADA 客户端的某个渲染进程崩溃后：
+1. 主进程会立刻侦测到并重启它。
+2. 渲染进程在重新加载时，会得知自己是“从崩溃中恢复”的。
+3. 基于这个状态，渲染进程可以向主进程请求恢复其崩溃前的最后状态，例如重新加载之前打开的监控页面、恢复图表的时间范围等，从而实现对用户透明的无缝恢复，极大提升系统的可用性。
 
 * 如何运行
 
@@ -38,7 +49,7 @@ npm install
 npm start
 #+end_src
 
-启动后，你将看到一个带有测试按钮的窗口。请同时观察终端的日志输出。
+启动后，你将看到两个并排的窗口，每个都带有测试按钮。请同时观察终端的日志输出。
 
 * 项目源代码
 
@@ -65,137 +76,174 @@ npm start
 
 ** main.js (主进程)
 
-这是应用的入口和核心。它负责创建浏览器窗口，并实现所有的监控和重启逻辑。
+这是应用的入口和核心。它负责创建和管理多个浏览器窗口，并为每个窗口实现独立的监控和重启逻辑。
 
-=render-process-gone= 事件监听器用于处理进程崩溃或被杀死的情况。
-
-心跳机制通过定时向渲染进程发送 =ping= 消息并期待 =pong= 回复来检测无响应状态。如果超过10秒未收到回复，则认为进程假死并重启它。
+- =windowStates=：这是一个 =Map= 对象，用于存储每个窗口的独立状态，包括心跳定时器 ID 和一个关键的 =loadReason= 标志。
+- =createWatchedWindow=：此函数负责创建一个新的浏览器窗口，并为其设置所有事件监听器。
+- =render-process-gone= 监听器：当进程崩溃时，它会更新对应窗口的 =loadReason= 为 ='recovery'=，然后重新加载页面。
+- 心跳机制：通过定时向渲染进程发送 =ping= 消息并期待 =pong= 回复来检测无响应状态。如果超时，同样会更新 =loadReason= 并重启。
+- =ipcMain.handle('get-load-reason')=：这是一个新增的 IPC 处理器。当渲染进程请求加载原因时，它会返回存储在 =windowStates= 中的值，然后立即将其重置为 ='initial'=，以确保用户手动刷新页面时不会被错误地识别为恢复状态。
 
 #+begin_src javascript :tangle main.js
 // 文件: main.js
 const { app, BrowserWindow, ipcMain } = require('electron');
 const path = require('path');
 
-let mainWindow;
-let heartbeatIntervalId = null; // 用于存储心跳定时器的 ID
+// 使用 Map 来存储每个窗口的状态
+// 键: webContents.id, 值: { unresponsiveTimer, heartbeatIntervalId, loadReason }
+const windowStates = new Map();
 
-function createWindow() {
-mainWindow = new BrowserWindow({
-width: 800,
-height: 600,
-webPreferences: {
-preload: path.join(__dirname, 'preload.js'),
-contextIsolation: true,
-nodeIntegration: false,
-},
-});
-
-mainWindow.loadFile('index.html');
-// mainWindow.webContents.openDevTools(); // 可选：打开开发者工具
-
-// =================================================================
-// 核心功能：渲染进程守护
-// =================================================================
-const webContents = mainWindow.webContents;
-let unresponsiveTimer = null;
 const HEARTBEAT_INTERVAL = 5000; // 每 5 秒发送一次 ping
 const UNRESPONSIVE_TIMEOUT = 10000; // 10 秒收不到 pong 就认为无响应
 
-// 1. 处理进程崩溃或被杀死
-webContents.on('render-process-gone', (event, details) => {
-console.error([Main] 渲染进程消失了！原因: ${details.reason});
-if (details.reason !== 'clean-exit') {
-console.log('[Main] 准备在 1 秒后重启渲染进程...');
-// 停止心跳检测，因为进程已经不存在了
-if (heartbeatIntervalId) clearInterval(heartbeatIntervalId);
-// 延迟一秒重启，避免过于频繁
-setTimeout(() => {
-if (mainWindow && !mainWindow.isDestroyed()) {
-console.log('[Main] 正在重启...');
-webContents.reload();
+function createWatchedWindow(htmlFile, position) {
+    const win = new BrowserWindow({
+        width: 800,
+        height: 600,
+        x: position.x,
+        y: position.y,
+        webPreferences: {
+            preload: path.join(__dirname, 'preload.js'),
+            contextIsolation: true,
+            nodeIntegration: false,
+        },
+    });
+
+    win.loadFile(htmlFile);
+    // win.webContents.openDevTools(); // 可选：打开开发者工具
+
+    const webContents = win.webContents;
+    const wcId = webContents.id;
+
+    console.log(`[Main] 创建窗口 ${wcId} 并加载 ${htmlFile}`);
+
+    // 为新窗口存储初始状态，增加 loadReason
+    windowStates.set(wcId, {
+        unresponsiveTimer: null,
+        heartbeatIntervalId: null,
+        loadReason: 'initial', // 'initial' 或 'recovery'
+    });
+
+    // 1. 处理进程崩溃或被杀死
+    webContents.on('render-process-gone', (event, details) => {
+        console.error(`[Main] 窗口 ${wcId} 的渲染进程消失了！原因: ${details.reason}`);
+        const state = windowStates.get(wcId);
+        if (state && state.heartbeatIntervalId) {
+            clearInterval(state.heartbeatIntervalId);
+        }
+
+        if (details.reason !== 'clean-exit') {
+            console.log(`[Main] 准备在 1 秒后重启窗口 ${wcId} 的渲染进程...`);
+            // 在重启前，将加载原因设置为 'recovery'
+            windowStates.set(wcId, { ...windowStates.get(wcId), loadReason: 'recovery' });
+            setTimeout(() => {
+                if (!win.isDestroyed()) {
+                    console.log(`[Main] 正在重启窗口 ${wcId}...`);
+                    webContents.reload();
+                }
+            }, 1000);
+        }
+    });
+
+    // 2. 实现心跳检测机制
+    const startHeartbeat = () => {
+        if (win.isDestroyed()) return;
+
+        console.log(`[Main] > ping to window ${wcId}`);
+        webContents.send('ping');
+
+        const state = windowStates.get(wcId);
+        if (state.unresponsiveTimer) clearTimeout(state.unresponsiveTimer);
+
+        const newUnresponsiveTimer = setTimeout(() => {
+            console.error(`[Main] 窗口 ${wcId} 的渲染进程无响应，准备重启...`);
+            // 在重启前，将加载原因设置为 'recovery'
+            windowStates.set(wcId, { ...windowStates.get(wcId), loadReason: 'recovery' });
+            if (!win.isDestroyed()) {
+                webContents.reload();
+            }
+        }, UNRESPONSIVE_TIMEOUT);
+        
+        windowStates.set(wcId, { ...state, unresponsiveTimer: newUnresponsiveTimer });
+    };
+
+    // 页面加载完成后，开始心跳循环
+    webContents.on('did-finish-load', () => {
+        console.log(`[Main] 窗口 ${wcId} 页面加载完成，启动心跳检测。`);
+        const state = windowStates.get(wcId);
+        if (state.heartbeatIntervalId) clearInterval(state.heartbeatIntervalId);
+        const newHeartbeatIntervalId = setInterval(startHeartbeat, HEARTBEAT_INTERVAL);
+        windowStates.set(wcId, { ...state, heartbeatIntervalId: newHeartbeatIntervalId });
+    });
+
+    // 窗口关闭时进行清理
+    win.on('closed', () => {
+        console.log(`[Main] 窗口 ${wcId} 已关闭，清理相关资源。`);
+        const state = windowStates.get(wcId);
+        if (state) {
+            if (state.heartbeatIntervalId) clearInterval(state.heartbeatIntervalId);
+            if (state.unresponsiveTimer) clearTimeout(state.unresponsiveTimer);
+            windowStates.delete(wcId);
+        }
+    });
 }
-}, 1000);
-}
+
+// IPC: 让渲染进程获取加载原因
+ipcMain.handle('get-load-reason', (event) => {
+    const wcId = event.sender.id;
+    const state = windowStates.get(wcId);
+    if (state) {
+        const reason = state.loadReason;
+        // 返回原因后，立即将其重置为 'initial'，
+        // 以免用户手动刷新时被错误地识别为 'recovery'
+        windowStates.set(wcId, { ...state, loadReason: 'initial' });
+        return reason;
+    }
+    return 'initial'; // 默认值
 });
 
-// 2. 实现心跳检测机制，处理无响应
-const startHeartbeat = () => {
-// 如果窗口已经销毁，则停止
-if (mainWindow.isDestroyed()) {
-if (heartbeatIntervalId) clearInterval(heartbeatIntervalId);
-return;
-}
-
-console.log('[Main] > ping');
-webContents.send('ping');
-
-// 如果上一个无响应定时器还在，先清除
-if (unresponsiveTimer) clearTimeout(unresponsiveTimer);
-
-unresponsiveTimer = setTimeout(() => {
-  console.error('[Main] 渲染进程无响应，准备重启...');
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    webContents.reload(); // 重启
-  }
-}, UNRESPONSIVE_TIMEOUT);
-
-};
-
-// 监听 pong 回复
-ipcMain.on('pong', () => {
-console.log('[Main] < pong');
-// 清除无响应定时器，因为收到了回复
-if (unresponsiveTimer) {
-clearTimeout(unresponsiveTimer);
-unresponsiveTimer = null;
-}
+// IPC: 监听 pong 回复
+ipcMain.on('pong', (event) => {
+    const wcId = event.sender.id;
+    console.log(`[Main] < pong from window ${wcId}`);
+    const state = windowStates.get(wcId);
+    if (state && state.unresponsiveTimer) {
+        clearTimeout(state.unresponsiveTimer);
+        windowStates.set(wcId, { ...state, unresponsiveTimer: null });
+    }
 });
 
-// 监听渲染进程的强制崩溃请求
-ipcMain.on('force-crash', () => {
-console.log('[Main] 收到渲染进程的崩溃请求，正在使其崩溃...');
-webContents.forcefullyCrashRenderer();
+// IPC: 监听强制崩溃请求
+ipcMain.on('force-crash', (event) => {
+    const wcId = event.sender.id;
+    console.log(`[Main] 收到窗口 ${wcId} 的崩溃请求，正在使其崩溃...`);
+    event.sender.forcefullyCrashRenderer();
 });
 
-// 页面加载完成后，开始心跳循环
-webContents.on('did-finish-load', () => {
-console.log('[Main] 页面加载完成，启动心跳检测。');
-// 先清除旧的定时器（如果有的话，比如在 reload 后）
-if (heartbeatIntervalId) clearInterval(heartbeatIntervalId);
-// 启动新的心跳循环
-heartbeatIntervalId = setInterval(startHeartbeat, HEARTBEAT_INTERVAL);
+app.whenReady().then(() => {
+    createWatchedWindow('index.html', { x: 100, y: 100 });
+    createWatchedWindow('index2.html', { x: 950, y: 100 });
 });
-
-// =================================================================
-
-mainWindow.on('closed', () => {
-// 清理工作
-if (heartbeatIntervalId) clearInterval(heartbeatIntervalId);
-if (unresponsiveTimer) clearTimeout(unresponsiveTimer);
-ipcMain.removeAllListeners('pong');
-ipcMain.removeAllListeners('force-crash');
-mainWindow = null;
-});
-}
-
-app.whenReady().then(createWindow);
 
 app.on('window-all-closed', () => {
-if (process.platform !== 'darwin') {
-app.quit();
-}
+    if (process.platform !== 'darwin') {
+        app.quit();
+    }
 });
 
 app.on('activate', () => {
-if (BrowserWindow.getAllWindows().length === 0) {
-createWindow();
-}
+    if (BrowserWindow.getAllWindows().length === 0) {
+        createWatchedWindow('index.html', { x: 100, y: 100 });
+        createWatchedWindow('index2.html', { x: 950, y: 100 });
+    }
 });
 #+end_src
 
 ** preload.js (预加载脚本)
 
-这是主进程和渲染进程之间的安全桥梁。出于安全考虑，我们禁用了 =nodeIntegration= 并开启了 =contextIsolation=。=preload.js= 脚本通过 =contextBridge= 将主进程和渲染进程通信所必需的 API 安全地暴露给渲染进程的 =window= 对象。
+预加载脚本通过 =contextBridge= 将主进程和渲染进程通信所必需的 API 安全地暴露给渲染进程。
+
+这里新增了 =getLoadReason= 函数，它通过 =ipcRenderer.invoke= 调用主进程中对应的 `handle` 处理器，以异步方式获取加载原因。
 
 #+begin_src javascript :tangle preload.js
 // 文件: preload.js
@@ -203,24 +251,23 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 // 通过 contextBridge 安全地将选定的 API 暴露给渲染进程
 contextBridge.exposeInMainWorld('electronAPI', {
-// 监听来自主进程的 ping
-onPing: (callback) => ipcRenderer.on('ping', callback),
-// 发送 pong 给主进程
-sendPong: () => ipcRenderer.send('pong'),
-// 请求主进程使自己崩溃
-forceCrash: () => ipcRenderer.send('force-crash'),
+    // 监听来自主进程的 ping
+    onPing: (callback) => ipcRenderer.on('ping', callback),
+    // 发送 pong 给主进程
+    sendPong: () => ipcRenderer.send('pong'),
+    // 请求主进程使自己崩溃
+    forceCrash: () => ipcRenderer.send('force-crash'),
+    // 获取加载原因
+    getLoadReason: () => ipcRenderer.invoke('get-load-reason'),
 });
 #+end_src
 
-** index.html (UI 界面)
+** index.html (UI 界面 1)
 
-这是应用的界面文件，非常简单。它包含了一些说明文字和两个用于测试的按钮。
+主窗口的界面文件。
 #+begin_src html :tangle index.html
-
 <!-- 文件: index.html -->
-
 <!DOCTYPE html>
-
 <html>
 <head>
 <meta charset="UTF-8">
@@ -252,17 +299,49 @@ forceCrash: () => ipcRenderer.send('force-crash'),
 </html>
 #+end_src
 
+** index2.html (UI 界面 2)
+
+第二个独立窗口的界面文件，用于对比测试。
+#+begin_src html :tangle index2.html
+<!-- 文件: index2.html -->
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>渲染进程守护 (窗口 2)</title>
+<meta http-equiv="Content-Security-Policy" content="script-src 'self'">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<h1>渲染进程守护示例 (窗口 2)</h1>
+<p>该窗口受主进程监控。如果它崩溃或超过10秒无响应，主进程将自动重启它。</p>
+
+<div class="card">
+    <h2>测试功能</h2>
+    <div class="button-group">
+        <button id="crash-btn">1. 模拟崩溃</button>
+        <button id="freeze-btn">2. 模拟假死 (15秒)</button>
+    </div>
+    <p class="note">点击后，观察终端（命令行）和此窗口的变化。</p>
+</div>
+
+<div class="card">
+    <h2>状态日志</h2>
+    <div id="log-container"></div>
+</div>
+
+<script src="./renderer.js"></script>
+
+</body>
+</html>
+#+end_src
+
 ** renderer.js (渲染进程逻辑)
 
-此脚本负责渲染进程的交互逻辑。
+此脚本负责渲染进程的交互逻辑，两个窗口共用此文件。
 
-它监听来自主进程的 =ping= 消息，并立即回复 =pong=。
-
-它为两个测试按钮绑定了事件：
-
-“模拟崩溃”按钮会通过 IPC 请求主进程来强制结束自己。
-
-“模拟假死”按钮会执行一个长时间的同步循环，阻塞渲染进程，使其无法响应心跳，从而触发主进程的无响应重启机制。
+- =initialize=：这是一个新的异步函数，在脚本加载时运行。它调用 =window.electronAPI.getLoadReason()= 来获取加载原因。
+- *状态区分*：根据返回的原因是 ='initial'= 还是 ='recovery'=，它会在界面上打印出不同的日志信息。在一个真实的 SCADA 应用中，这里就是执行页面状态恢复逻辑的地方。
 
 #+begin_src javascript :tangle renderer.js
 // 文件: renderer.js
@@ -271,44 +350,58 @@ const freezeBtn = document.getElementById('freeze-btn');
 const logContainer = document.getElementById('log-container');
 
 function log(message) {
-const p = document.createElement('p');
-p.textContent = [${new Date().toLocaleTimeString()}] ${message};
-logContainer.prepend(p);
-console.log(message);
+    const p = document.createElement('p');
+    p.textContent = `[${new Date().toLocaleTimeString()}] ${message}`;
+    logContainer.prepend(p);
+    console.log(message);
 }
 
-log('渲染进程已启动并加载脚本。');
+// 页面加载时执行的初始化函数
+async function initialize() {
+    const reason = await window.electronAPI.getLoadReason();
+    if (reason === 'recovery') {
+        log('页面已从崩溃或无响应中恢复。');
+    } else {
+        log('页面首次加载。');
+    }
+}
+
+initialize();
 
 // 1. 响应心跳
 window.electronAPI.onPing(() => {
-log('> 收到 ping, < 回复 pong');
-window.electronAPI.sendPong();
+    log('> 收到 ping, < 回复 pong');
+    window.electronAPI.sendPong();
 });
 
 // 2. 模拟崩溃
 crashBtn.addEventListener('click', () => {
-log('警告：即将请求主进程使此页面崩溃！');
-// 请求主进程来“杀死”自己
-window.electronAPI.forceCrash();
+    log('警告：即将请求主进程使此页面崩溃！');
+    // 请求主进程来“杀死”自己
+    window.electronAPI.forceCrash();
 });
 
 // 3. 模拟假死（长时间同步任务）
 freezeBtn.addEventListener('click', () => {
-log('警告：即将进入15秒的假死状态，将无法响应任何操作...');
-freezeBtn.disabled = true;
-freezeBtn.textContent = '假死中...';
+    log('警告：即将进入15秒的假死状态，将无法响应任何操作...');
+    freezeBtn.disabled = true;
+    freezeBtn.textContent = '假死中...';
 
-const freezeDuration = 15000; // 15秒，长于10秒的超时阈值
-const end = Date.now() + freezeDuration;
+    // 使用 setTimeout 将阻塞操作推迟到下一个事件循环
+    // 这给了浏览器足够的时间来重新渲染按钮的状态
+    setTimeout(() => {
+        const freezeDuration = 15000; // 15秒，长于10秒的超时阈值
+        const end = Date.now() + freezeDuration;
 
-// 这是一个同步的、阻塞主线程的循环
-while (Date.now() < end) {
-// 什么也不做，就是空转，让进程卡住
-}
+        // 这是一个同步的、阻塞主线程的循环
+        while (Date.now() < end) {
+            // 什么也不做，就是空转，让进程卡住
+        }
 
-log('假死状态结束（理论上这行代码不会被执行，因为页面会被重启）。');
-freezeBtn.disabled = false;
-freezeBtn.textContent = '2. 模拟假死 (15秒)';
+        log('假死状态结束（理论上这行代码不会被执行，因为页面会被重启）。');
+        freezeBtn.disabled = false;
+        freezeBtn.textContent = '2. 模拟假死 (15秒)';
+    }, 100); // 延迟100毫秒确保UI更新
 });
 #+end_src
 

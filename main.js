@@ -3,7 +3,7 @@ const { app, BrowserWindow, ipcMain } = require('electron');
 const path = require('path');
 
 // 使用 Map 来存储每个窗口的状态
-// 键: webContents.id, 值: { unresponsiveTimer, heartbeatIntervalId }
+// 键: webContents.id, 值: { unresponsiveTimer, heartbeatIntervalId, loadReason }
 const windowStates = new Map();
 
 const HEARTBEAT_INTERVAL = 5000; // 每 5 秒发送一次 ping
@@ -30,23 +30,25 @@ function createWatchedWindow(htmlFile, position) {
 
     console.log(`[Main] 创建窗口 ${wcId} 并加载 ${htmlFile}`);
 
-    // 为新窗口存储初始状态
+    // 为新窗口存储初始状态，增加 loadReason
     windowStates.set(wcId, {
         unresponsiveTimer: null,
         heartbeatIntervalId: null,
+        loadReason: 'initial', // 'initial' 或 'recovery'
     });
 
     // 1. 处理进程崩溃或被杀死
     webContents.on('render-process-gone', (event, details) => {
         console.error(`[Main] 窗口 ${wcId} 的渲染进程消失了！原因: ${details.reason}`);
         const state = windowStates.get(wcId);
-        // 停止心跳检测，因为进程已经不存在了
         if (state && state.heartbeatIntervalId) {
             clearInterval(state.heartbeatIntervalId);
         }
 
         if (details.reason !== 'clean-exit') {
             console.log(`[Main] 准备在 1 秒后重启窗口 ${wcId} 的渲染进程...`);
+            // 在重启前，将加载原因设置为 'recovery'
+            windowStates.set(wcId, { ...windowStates.get(wcId), loadReason: 'recovery' });
             setTimeout(() => {
                 if (!win.isDestroyed()) {
                     console.log(`[Main] 正在重启窗口 ${wcId}...`);
@@ -58,23 +60,20 @@ function createWatchedWindow(htmlFile, position) {
 
     // 2. 实现心跳检测机制
     const startHeartbeat = () => {
-        if (win.isDestroyed()) {
-            return; // 窗口已关闭，无需继续
-        }
+        if (win.isDestroyed()) return;
 
         console.log(`[Main] > ping to window ${wcId}`);
         webContents.send('ping');
 
         const state = windowStates.get(wcId);
-        // 如果上一个无响应定时器还在，先清除
-        if (state.unresponsiveTimer) {
-            clearTimeout(state.unresponsiveTimer);
-        }
+        if (state.unresponsiveTimer) clearTimeout(state.unresponsiveTimer);
 
         const newUnresponsiveTimer = setTimeout(() => {
             console.error(`[Main] 窗口 ${wcId} 的渲染进程无响应，准备重启...`);
+            // 在重启前，将加载原因设置为 'recovery'
+            windowStates.set(wcId, { ...windowStates.get(wcId), loadReason: 'recovery' });
             if (!win.isDestroyed()) {
-                webContents.reload(); // 重启
+                webContents.reload();
             }
         }, UNRESPONSIVE_TIMEOUT);
         
@@ -85,11 +84,7 @@ function createWatchedWindow(htmlFile, position) {
     webContents.on('did-finish-load', () => {
         console.log(`[Main] 窗口 ${wcId} 页面加载完成，启动心跳检测。`);
         const state = windowStates.get(wcId);
-        // 先清除旧的定时器（如果有的话，比如在 reload 后）
-        if (state.heartbeatIntervalId) {
-            clearInterval(state.heartbeatIntervalId);
-        }
-        // 启动新的心跳循环
+        if (state.heartbeatIntervalId) clearInterval(state.heartbeatIntervalId);
         const newHeartbeatIntervalId = setInterval(startHeartbeat, HEARTBEAT_INTERVAL);
         windowStates.set(wcId, { ...state, heartbeatIntervalId: newHeartbeatIntervalId });
     });
@@ -106,8 +101,21 @@ function createWatchedWindow(htmlFile, position) {
     });
 }
 
-// 通用的 IPC 监听器
-// 监听 pong 回复
+// IPC: 让渲染进程获取加载原因
+ipcMain.handle('get-load-reason', (event) => {
+    const wcId = event.sender.id;
+    const state = windowStates.get(wcId);
+    if (state) {
+        const reason = state.loadReason;
+        // 返回原因后，立即将其重置为 'initial'，
+        // 以免用户手动刷新时被错误地识别为 'recovery'
+        windowStates.set(wcId, { ...state, loadReason: 'initial' });
+        return reason;
+    }
+    return 'initial'; // 默认值
+});
+
+// IPC: 监听 pong 回复
 ipcMain.on('pong', (event) => {
     const wcId = event.sender.id;
     console.log(`[Main] < pong from window ${wcId}`);
@@ -118,7 +126,7 @@ ipcMain.on('pong', (event) => {
     }
 });
 
-// 监听渲染进程的强制崩溃请求
+// IPC: 监听强制崩溃请求
 ipcMain.on('force-crash', (event) => {
     const wcId = event.sender.id;
     console.log(`[Main] 收到窗口 ${wcId} 的崩溃请求，正在使其崩溃...`);
@@ -137,8 +145,6 @@ app.on('window-all-closed', () => {
 });
 
 app.on('activate', () => {
-    // 在 macOS 上，当所有窗口都关闭后点击 dock 图标，
-    // 通常会重新创建一个窗口。这里我们恢复两个窗口。
     if (BrowserWindow.getAllWindows().length === 0) {
         createWatchedWindow('index.html', { x: 100, y: 100 });
         createWatchedWindow('index2.html', { x: 950, y: 100 });
